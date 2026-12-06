@@ -2,19 +2,27 @@
 
 use std::f32::consts::TAU;
 
-use chrono::Local;
 use gpui_kit::{
     App, Bounds, ClickEvent, Context, Entity, FocusHandle, FontFeatures, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, PathBuilder, Pixels, Point, SharedString, Subscription,
-    WeakEntity, Window, WindowAppearance, assets::IconName, canvas, deferred, div, point,
-    prelude::*, px, rgb, svg,
+    KeyDownEvent, PathBuilder, Pixels, Point, Subscription, WeakEntity, Window, WindowAppearance,
+    assets::IconName, canvas, div, point, prelude::*, px, rgb, svg,
 };
 
 use crate::Controller;
-use crate::timer::{FOCUS_CHOICES, Phase, SESSIONS_PER_CYCLE, Timer};
+use crate::timer::{Rhythm, SESSIONS_PER_CYCLE, Timer};
 
 pub const WIDTH: f32 = 340.0;
-pub const HEIGHT: f32 = 460.0;
+pub const HEIGHT: f32 = 420.0;
+/// Extra room for the rhythm toggle, which only shows at the start of a cycle.
+pub const HEIGHT_WITH_RHYTHM: f32 = 454.0;
+
+pub fn height(at_cycle_start: bool) -> f32 {
+    if at_cycle_start {
+        HEIGHT_WITH_RHYTHM
+    } else {
+        HEIGHT
+    }
+}
 const RING: f32 = 228.0;
 const RING_STROKE: f32 = 12.0;
 
@@ -22,7 +30,6 @@ pub struct Popup {
     timer: Entity<Timer>,
     controller: WeakEntity<Controller>,
     focus: FocusHandle,
-    menu_open: bool,
     was_active: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -53,7 +60,6 @@ impl Popup {
             timer,
             controller,
             focus,
-            menu_open: false,
             was_active: window.is_window_active(),
             _subscriptions: subscriptions,
         }
@@ -68,12 +74,9 @@ impl Popup {
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event.keystroke.key.as_str() {
-            "space" => self.timer.update(cx, |t, cx| t.toggle(cx)),
-            "r" => self.timer.update(cx, |t, cx| t.reset(cx)),
-            "s" | "right" => self.timer.update(cx, |t, cx| t.skip(cx)),
-            "escape" if self.menu_open => {
-                self.menu_open = false;
-                cx.notify();
+            "space" => {
+                let controller = self.controller.clone();
+                let _ = controller.update(cx, |controller, cx| controller.user_toggle(cx));
             }
             "escape" => self.dismiss(false, window, cx),
             _ => return,
@@ -91,16 +94,15 @@ impl Render for Popup {
         let time = t.display();
         let phase = t.phase();
         let completed = t.completed();
-        let focus_mins = t.focus_mins();
-        let hint = hint(t);
+        let at_start = t.at_cycle_start();
 
         let timer = self.timer.clone();
         let on_reset = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
             timer.update(cx, |t, cx| t.reset(cx))
         };
-        let timer = self.timer.clone();
+        let controller = self.controller.clone();
         let on_toggle = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            timer.update(cx, |t, cx| t.toggle(cx))
+            let _ = controller.update(cx, |controller, cx| controller.user_toggle(cx));
         };
         let timer = self.timer.clone();
         let on_skip = move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -173,7 +175,11 @@ impl Render for Popup {
                     .child(
                         round_button(
                             "play-pause",
-                            if running { IconName::Pause } else { IconName::Play },
+                            if running {
+                                IconName::Pause
+                            } else {
+                                IconName::Play
+                            },
                             68.,
                             24.,
                             p.accent,
@@ -194,131 +200,81 @@ impl Render for Popup {
                         on_skip,
                     )),
             )
-            // --- cycle dots + focus length ---
+            // --- cycle dots ---
             .child(
-                div()
-                    .mt(px(22.))
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .child(
-                        div().flex().gap(px(6.)).children((0..SESSIONS_PER_CYCLE).map(|i| {
-                            div()
-                                .size(px(8.))
-                                .rounded_full()
-                                .bg(if i < completed { p.dot_on } else { p.dot_off })
+                div().mt(px(22.)).h(px(24.)).flex().items_center().child(
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .children((0..SESSIONS_PER_CYCLE).map(|i| {
+                            div().size(px(8.)).rounded_full().bg(if i < completed {
+                                p.dot_on
+                            } else {
+                                p.dot_off
+                            })
                         })),
-                    )
-                    .child(div().w(px(1.)).h(px(16.)).bg(p.border))
-                    .child(
-                        div()
-                            .id("focus-chip")
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(px(15.))
-                            .text_color(p.muted)
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(p.fg))
-                            .child(format!("{} focus", focus_label(focus_mins)))
-                            .child(
-                                svg()
-                                    .path(IconName::ChevronDown.path())
-                                    .size(px(14.))
-                                    .text_color(p.muted),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.menu_open = !this.menu_open;
-                                cx.notify();
-                            })),
-                    ),
+                ),
             )
-            // --- hint ---
-            .child(
-                div()
-                    .mt(px(18.))
-                    .text_size(px(12.))
-                    .text_color(p.faint)
-                    .child(hint),
-            )
-            .when(self.menu_open, |root| root.child(self.focus_menu(focus_mins, &p, cx)))
+            .when(at_start, |el| el.child(self.rhythm_toggle(&p, cx)))
     }
 }
 
 impl Popup {
-    /// The focus-length picker, drawn over a backdrop that swallows the click
-    /// that closes it (so that click can't also land on a button underneath).
-    fn focus_menu(&self, current: u32, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let items = FOCUS_CHOICES.iter().enumerate().map(|(i, &(mins, label))| {
-            let selected = mins == current;
-            let timer = self.timer.clone();
-            div()
-                .id(("focus-option", i))
-                .w_full()
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(10.))
-                .text_size(px(15.))
-                .cursor_pointer()
-                .map(|el| {
-                    if selected {
-                        el.bg(p.accent).text_color(p.accent_fg).font_weight(FontWeight::SEMIBOLD)
-                    } else {
-                        el.text_color(p.fg).hover(|s| s.bg(p.btn))
-                    }
-                })
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    timer.update(cx, |t, cx| t.set_focus_mins(mins, cx));
-                    this.menu_open = false;
-                    cx.notify();
-                }))
-        });
-
-        deferred(
-            div()
-                .id("focus-menu-backdrop")
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.menu_open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom(px(74.))
-                        .flex()
-                        .justify_center()
-                        .child(
-                            div()
-                                .id("focus-menu")
-                                .w(px(176.))
-                                .p(px(8.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .bg(p.card)
-                                .border_1()
-                                .border_color(p.border)
-                                .rounded(px(18.))
-                                .shadow_xl()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .children(items),
-                        ),
-                ),
-        )
-        .with_priority(1)
+    /// A quiet two-option switch, shown only while the cycle hasn't started.
+    fn rhythm_toggle(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let rhythm = self.timer.read(cx).rhythm();
+        let classic = self.timer.clone();
+        let long = self.timer.clone();
+        div()
+            .mt(px(12.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(13.))
+            .child(rhythm_option(
+                "rhythm-classic",
+                "Classic 25/5",
+                rhythm == Rhythm::Standard,
+                p,
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    classic.update(cx, |t, cx| t.set_rhythm(Rhythm::Standard, cx))
+                },
+            ))
+            .child(div().text_color(p.muted).child("·"))
+            .child(rhythm_option(
+                "rhythm-long",
+                "Long 50/10",
+                rhythm == Rhythm::Long,
+                p,
+                move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                    long.update(cx, |t, cx| t.set_rhythm(Rhythm::Long, cx))
+                },
+            ))
     }
+}
+
+fn rhythm_option(
+    id: &'static str,
+    label: &'static str,
+    selected: bool,
+    p: &Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let option = div()
+        .id(id)
+        .h_full()
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_color(if selected { p.fg } else { p.muted })
+        .child(label);
+    let option = if selected {
+        option
+    } else {
+        option.hover(|s| s.text_color(p.fg))
+    };
+    option.on_click(on_click)
 }
 
 fn round_button(
@@ -392,30 +348,6 @@ fn paint_arc(
     }
 }
 
-fn hint(t: &Timer) -> SharedString {
-    if t.is_running() {
-        let end = Local::now()
-            + chrono::Duration::from_std(t.remaining()).unwrap_or_default();
-        let what = if t.phase() == Phase::Focus { "focus" } else { "break" };
-        format!("{what} until {}", end.format("%-I:%M %p")).into()
-    } else if !t.is_pristine() {
-        "paused · reset to restart this session".into()
-    } else if t.phase() == Phase::Focus && t.completed() == 0 {
-        "space to start · esc to hide".into()
-    } else {
-        "press reset to start a fresh cycle".into()
-    }
-}
-
-fn focus_label(mins: u32) -> String {
-    if mins >= 60 && mins % 60 == 0 {
-        let h = mins / 60;
-        format!("{h} hr{}", if h == 1 { "" } else { "s" })
-    } else {
-        format!("{mins} min")
-    }
-}
-
 /// GPUI has no letter-spacing style; thin spaces between glyphs give the
 /// same tracked-out caps look.
 fn letterspaced(text: &str) -> String {
@@ -439,7 +371,6 @@ struct Palette {
     border: Hsla,
     fg: Hsla,
     muted: Hsla,
-    faint: Hsla,
     track: Hsla,
     btn: Hsla,
     btn_hover: Hsla,
@@ -459,7 +390,6 @@ impl Palette {
                 border: c(0x2E2C2A),
                 fg: c(0xF2F0ED),
                 muted: c(0x9C978F),
-                faint: c(0x6E6A64),
                 track: c(0x2E2C2A),
                 btn: c(0x2A2826),
                 btn_hover: c(0x363431),
@@ -474,7 +404,6 @@ impl Palette {
                 border: c(0xE8E5E0),
                 fg: c(0x1F1F1F),
                 muted: c(0x8C8781),
-                faint: c(0xB0ABA5),
                 track: c(0xEDEAE6),
                 btn: c(0xF0EEEA),
                 btn_hover: c(0xE6E3DE),

@@ -7,8 +7,12 @@ use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use std::sync::Arc;
 use tray_icon::{
     Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
-    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
+    menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
+
+/// The menu bar logo, embedded so the app ships with no runtime files.
+/// 36px at 2x, black on transparent; as a template image macOS recolors it.
+const MENU_ICON_PNG: &[u8] = include_bytes!("../assets/pomoTemplate@2x.png");
 
 /// Where the status item sits on screen, in physical pixels with the origin
 /// at the top-left of the primary display.
@@ -28,8 +32,8 @@ pub enum TrayMsg {
 pub struct Tray {
     icon: TrayIcon,
     pub start_pause: MenuItem,
-    pub reset: MenuItem,
     pub skip: MenuItem,
+    pub long_focus: CheckMenuItem,
     pub quit: MenuItem,
     title: Option<String>,
 }
@@ -60,14 +64,15 @@ impl Tray {
         })));
 
         let start_pause = MenuItem::new("Start", true, None);
-        let reset = MenuItem::new("Reset", true, None);
         let skip = MenuItem::new("Skip", true, None);
+        let long_focus = CheckMenuItem::new("Long focus (50/10)", true, false, None);
         let quit = MenuItem::new("Quit Pomo", true, None);
         let menu = Menu::new();
         menu.append_items(&[
             &start_pause,
-            &reset,
             &skip,
+            &PredefinedMenuItem::separator(),
+            &long_focus,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -76,9 +81,9 @@ impl Tray {
         let builder = TrayIconBuilder::new();
         // As a template image macOS tints it for light/dark menu bars.
         #[cfg(target_os = "macos")]
-        let builder = builder.with_icon_templated(timer_glyph());
+        let builder = builder.with_icon_templated(menu_bar_icon());
         #[cfg(not(target_os = "macos"))]
-        let builder = builder.with_icon(timer_glyph());
+        let builder = builder.with_icon(menu_bar_icon());
         let icon = builder
             .with_menu(Box::new(menu))
             .with_menu_on_left_click(false) // left click opens the popup, right click the menu
@@ -89,8 +94,8 @@ impl Tray {
         let tray = Self {
             icon,
             start_pause,
-            reset,
             skip,
+            long_focus,
             quit,
             title: None,
         };
@@ -106,50 +111,23 @@ impl Tray {
     }
 
     pub fn set_running(&self, running: bool) {
-        self.start_pause.set_text(if running { "Pause" } else { "Start" });
+        self.start_pause
+            .set_text(if running { "Pause" } else { "Start" });
+    }
+
+    pub fn set_long_focus(&self, long: bool) {
+        if self.long_focus.is_checked() != long {
+            self.long_focus.set_checked(long);
+        }
     }
 }
 
-/// A stopwatch drawn into an RGBA buffer, so the app ships with no image files.
-/// Black on transparent; as a template image macOS recolors it.
-fn timer_glyph() -> Icon {
-    const S: usize = 36; // 18pt at 2x
-    const SS: usize = 4; // supersampling per axis
-    let (cx, cy) = (S as f32 / 2.0, S as f32 / 2.0 + 2.0);
-    let ring_r = 12.5;
-    let ring_w = 3.0;
-
-    let inside = |x: f32, y: f32| -> bool {
-        let (dx, dy) = (x - cx, y - cy);
-        let d = (dx * dx + dy * dy).sqrt();
-        let ring = (d - ring_r).abs() <= ring_w / 2.0;
-        // hand: from centre towards one o'clock
-        let (hx, hy) = (0.5f32, -0.866f32);
-        let along = dx * hx + dy * hy;
-        let across = (dx * -hy + dy * hx).abs();
-        let hand = (0.0..=8.0).contains(&along) && across <= 1.4;
-        let hub = d <= 2.4;
-        // crown on top
-        let crown = (x - cx).abs() <= 3.0 && y >= 1.5 && y <= 4.5;
-        let stem = (x - cx).abs() <= 1.3 && y > 4.5 && y <= cy - ring_r;
-        ring || hand || hub || crown || stem
-    };
-
-    let mut rgba = vec![0u8; S * S * 4];
-    for py in 0..S {
-        for px in 0..S {
-            let mut hits = 0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    let x = px as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let y = py as f32 + (sy as f32 + 0.5) / SS as f32;
-                    hits += inside(x, y) as u32;
-                }
-            }
-            let a = (hits * 255 / (SS * SS) as u32) as u8;
-            let i = (py * S + px) * 4;
-            rgba[i + 3] = a;
-        }
-    }
-    Icon::from_rgba(rgba, S as u32, S as u32).expect("valid icon buffer")
+/// Decode the embedded logo into an RGBA icon. The asset is 2x, so it is drawn
+/// at 16x18 points and stays sharp on Retina displays.
+fn menu_bar_icon() -> Icon {
+    let image = image::load_from_memory(MENU_ICON_PNG)
+        .expect("decode menu bar icon")
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    Icon::from_rgba_with_scale(image.into_raw(), width, height, 2.0).expect("valid icon buffer")
 }

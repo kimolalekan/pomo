@@ -1,20 +1,41 @@
 [package]
 name = "pomo"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 gpui-kit = "0.12.0"
-chrono = "0.4"
 futures = "0.3"
 tray-icon = "0.28"
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray"] }
-objc2-app-kit = { version = "0.3", features = ["NSScreen", "objc2-core-foundation"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSBundle",
+    "NSNotification",
+    "NSString",
+    "block2",
+    "NSOperation",
+] }
+objc2-app-kit = { version = "0.3", features = ["NSScreen", "NSWorkspace", "objc2-core-foundation"] }
+objc2-core-foundation = "0.3"
+objc2-user-notifications = "0.3"
+block2 = "0.6"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[package.metadata.bundle]
+name = "Pomo"
+identifier = "ng.pomo.app"
+icon = ["assets/Pomo.icns", "assets/pomo-1024.png"]
+category = "public.app-category.productivity"
+
+[package.metadata.bundle.osx]
+minimum_system_version = "12.0"
+# Merged into the generated Info.plist; menu bar app, so no Dock icon.
+info_plist_exts = ["packaging/Info.plist.ext"]

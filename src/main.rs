@@ -1,10 +1,12 @@
 //! Pomo: a Pomodoro timer that lives in the macOS menu bar.
 //!
-//! Left-click the menu bar item to open the timer, right-click for a menu
-//! with Start/Pause, Reset, Skip and Quit. While a session runs, the
-//! countdown is shown next to the icon.
+//! Left-click the menu bar item to open the timer, right-click for a menu with
+//! Start/Pause, Skip, the long-focus option and Quit. While a session runs, the
+//! time left is shown next to the icon.
 
+mod alerts;
 mod popup;
+mod system;
 mod timer;
 mod tray;
 
@@ -12,13 +14,14 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gpui_kit::{
-    ActivationPolicy, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, QuitMode,
-    Subscription, Task, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    assets::AllAssets, point, px, size,
+    ActivationPolicy, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global,
+    QuitMode, Subscription, Task, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, assets::AllAssets, point, px, size,
 };
 
 use popup::Popup;
-use timer::{Phase, Timer, TimerEvent};
+use system::SystemEvent;
+use timer::{Phase, Rhythm, Timer, TimerEvent};
 use tray::{Anchor, Tray, TrayMsg};
 
 /// A tray click that lands this soon after the popup closed itself on blur is
@@ -31,29 +34,41 @@ pub struct Controller {
     popup: Option<AnyWindowHandle>,
     last_anchor: Option<Anchor>,
     closed_by_blur_at: Option<Instant>,
+    asked_for_notifications: bool,
     _subscriptions: Vec<Subscription>,
     _tray_events: Task<()>,
+    _system_events: Task<()>,
 }
 
 impl Controller {
     fn new(cx: &mut Context<Self>) -> Self {
         let timer = cx.new(|_| Timer::new());
         let (tray, mut rx) = Tray::new();
+        tray.set_long_focus(timer.read(cx).rhythm() == Rhythm::Long);
 
         let subscriptions = vec![
             cx.observe(&timer, |this, timer, cx| {
                 let t = timer.read(cx);
-                let title = (t.is_running() || !t.is_pristine()).then(|| t.display());
-                this.tray.set_title(title);
+                this.tray.set_title(t.tray_title());
                 this.tray.set_running(t.is_running());
-            }),
-            cx.subscribe(&timer, |this, _, event, cx| match event {
-                TimerEvent::Finished(phase) => {
-                    play_chime(*phase);
-                    if this.popup.is_none() {
-                        this.open_popup(this.last_anchor, cx);
-                    }
+                this.tray.set_long_focus(t.rhythm() == Rhythm::Long);
+                let height = popup::height(t.at_cycle_start());
+                if let Some(handle) = this.popup {
+                    let _ = handle.update(cx, |_, window, _| {
+                        let target = size(px(popup::WIDTH), px(height));
+                        if window.bounds().size != target {
+                            window.resize(target);
+                        }
+                    });
                 }
+            }),
+            cx.subscribe(&timer, |_, _, event, _| {
+                let TimerEvent::Finished(phase) = event;
+                let body = match phase {
+                    Phase::Focus => "Focus done. Break started.",
+                    _ => "Break over. Ready to focus.",
+                };
+                alerts::notify(body, *phase);
             }),
         ];
 
@@ -65,14 +80,28 @@ impl Controller {
             }
         });
 
+        let mut system_rx = system::observe();
+        let system_events = cx.spawn(async move |this, cx| {
+            while let Some(event) = system_rx.next().await {
+                if this
+                    .update(cx, |this, cx| this.handle_system(event, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
         Self {
             timer,
             tray,
             popup: None,
             last_anchor: None,
             closed_by_blur_at: None,
+            asked_for_notifications: false,
             _subscriptions: subscriptions,
             _tray_events: tray_events,
+            _system_events: system_events,
         }
     }
 
@@ -84,16 +113,43 @@ impl Controller {
             }
             TrayMsg::Menu(id) => {
                 if id == *self.tray.start_pause.id() {
-                    self.timer.update(cx, |t, cx| t.toggle(cx));
-                } else if id == *self.tray.reset.id() {
-                    self.timer.update(cx, |t, cx| t.reset(cx));
+                    self.user_toggle(cx);
                 } else if id == *self.tray.skip.id() {
                     self.timer.update(cx, |t, cx| t.skip(cx));
+                } else if id == *self.tray.long_focus.id() {
+                    let rhythm = if self.tray.long_focus.is_checked() {
+                        Rhythm::Long
+                    } else {
+                        Rhythm::Standard
+                    };
+                    self.timer.update(cx, |t, cx| t.set_rhythm(rhythm, cx));
                 } else if id == *self.tray.quit.id() {
                     cx.quit();
                 }
             }
         }
+    }
+
+    fn handle_system(&mut self, event: SystemEvent, cx: &mut Context<Self>) {
+        match event {
+            SystemEvent::Sleep | SystemEvent::Lock => {
+                self.timer.update(cx, |timer, cx| {
+                    if timer.phase() == Phase::Focus {
+                        timer.pause(cx);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Play/pause from the user: the only place that may ask for notification
+    /// permission, and only the first time.
+    pub fn user_toggle(&mut self, cx: &mut Context<Self>) {
+        if !self.asked_for_notifications {
+            self.asked_for_notifications = true;
+            alerts::request_permission();
+        }
+        self.timer.update(cx, |t, cx| t.toggle(cx));
     }
 
     fn toggle_popup(&mut self, cx: &mut Context<Self>) {
@@ -115,10 +171,11 @@ impl Controller {
     }
 
     fn open_popup(&mut self, anchor: Option<Anchor>, cx: &mut Context<Self>) {
+        let height = popup::height(self.timer.read(cx).at_cycle_start());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 popup_origin(anchor, cx),
-                size(px(popup::WIDTH), px(popup::HEIGHT)),
+                size(px(popup::WIDTH), px(height)),
             ))),
             titlebar: None,
             kind: WindowKind::PopUp,
@@ -137,10 +194,15 @@ impl Controller {
             cx.new(|cx| Popup::new(timer, controller, window, cx))
         }) {
             Ok(handle) => {
-                self.popup = Some(handle.into());
+                let handle = AnyWindowHandle::from(handle);
+                self.popup = Some(handle);
                 // An accessory app isn't frontmost by default; without this the
                 // popup never becomes key, so it can't take keys or detect blur.
                 cx.activate(true);
+                // A non-activating panel doesn't become key just because the
+                // app activated. Ask for the keyboard explicitly, or Space and
+                // Esc only work after the panel has been clicked.
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
             }
             Err(err) => eprintln!("pomo: failed to open popup: {err:#}"),
         }
@@ -171,7 +233,7 @@ fn popup_origin(anchor: Option<Anchor>, cx: &App) -> gpui_kit::Point<gpui_kit::P
             let bottom = (a.y + a.height) / scale;
             (mid_x as f32 - popup::WIDTH / 2.0, bottom as f32 + 6.0)
         }
-        // Opened by a finished session before the icon was ever clicked.
+        // Opened by the icon before its position was ever reported.
         None => (screen_w - popup::WIDTH - margin, 32.0),
     };
     let x = x.clamp(margin, (screen_w - popup::WIDTH - margin).max(margin));
@@ -191,19 +253,6 @@ fn primary_scale_factor() -> f64 {
 #[cfg(not(target_os = "macos"))]
 fn primary_scale_factor() -> f64 {
     1.0
-}
-
-fn play_chime(finished: Phase) {
-    #[cfg(target_os = "macos")]
-    {
-        let sound = match finished {
-            Phase::Focus => "/System/Library/Sounds/Glass.aiff",
-            Phase::ShortBreak | Phase::LongBreak => "/System/Library/Sounds/Hero.aiff",
-        };
-        let _ = std::process::Command::new("afplay").arg(sound).spawn();
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = finished;
 }
 
 struct AppState(#[allow(dead_code)] Entity<Controller>);
