@@ -147,6 +147,12 @@ impl Controller {
     pub fn user_toggle(&mut self, cx: &mut Context<Self>) {
         if !self.asked_for_notifications {
             self.asked_for_notifications = true;
+            // The system's permission alert is a Notification Center window at
+            // a lower level than our PopUp panel, so it would appear behind the
+            // popup. Close the popup for this one request.
+            if let Some(handle) = self.popup.take() {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
             alerts::request_permission();
         }
         self.timer.update(cx, |t, cx| t.toggle(cx));
