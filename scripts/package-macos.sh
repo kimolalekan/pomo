@@ -26,7 +26,7 @@ if [ -z "$VERSION" ]; then
   exit 1
 fi
 
-BUNDLE_ID="com.kimolalekan.pomo"
+BUNDLE_ID="ng.pomo.app"
 APP_NAME="Pomo"
 EXECUTABLE="pomo"
 DIST="dist"
